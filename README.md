@@ -1,287 +1,129 @@
 # Neo4j Bank Fraud Detection
 
-**A graph-based fraud detection system built with Neo4j, Cypher, Python, and FastAPI.**
+A graph-based fraud detector that models customers, accounts, shared
+identifiers and money transfers in **Neo4j**, finds **fraud rings, circular
+money flows and mule accounts** with Cypher, combines them into an explainable
+risk score, and serves everything through a **FastAPI** backend with an
+interactive network view.
 
-Identify suspicious banking activity by modeling customers, accounts, identifiers, and money transfers as a connected graph. Analyze relationships between entities to uncover potential fraud rings, circular transactions, shared identifiers, and money mule activity.
+---
 
-## Overview
+## Why a Graph?
 
-Traditional fraud detection systems often analyze transactions individually or rely on predefined rules. However, fraudulent activity can involve multiple accounts and customers connected through complex transaction networks.
+Fraud is relational. One account receiving many small payments looks normal on
+its own; the same account receiving from ten strangers and forwarding the money
+within hours does not. Customers who look unrelated may share a phone number or
+device. These patterns are paths and clusters, which a graph database queries
+directly — a relational database would need many self-joins.
 
-This project uses **Neo4j's graph database** to represent banking entities and their relationships, enabling relationship-based analysis to identify suspicious patterns that may be difficult to detect using isolated transaction records.
+## Graph Model
 
-The system includes synthetic banking data generation, graph data loading, Cypher-based detection queries, and an API layer built with FastAPI.
+```
+(:Customer)-[:OWNS]->(:Account)-[:TRANSFERRED {amount, ts}]->(:Account)
+(:Customer)-[:USES]->(:Device)
+(:Customer)-[:HAS_PHONE]->(:Phone)
+(:Customer)-[:HAS_ADDRESS]->(:Address)
+```
 
-## Key Features
+Uniqueness constraints on every node id and an index on `TRANSFERRED.ts` keep
+loading idempotent and time filters fast.
 
-- **Graph-Based Fraud Analysis:** Model customers, bank accounts, identifiers, and transfers as interconnected graph entities.
-- **Fraud Ring Detection:** Identify groups of customers or accounts connected through shared relationships.
-- **Circular Transaction Detection:** Detect potential cycles in money-transfer networks.
-- **Shared Identifier Analysis:** Flag entities that share identifiers, which may warrant further investigation.
-- **Money Mule Identification:** Explore suspicious account and transaction relationships associated with potential money mule activity.
-- **Synthetic Data Generation:** Generate test banking data with planted suspicious patterns for evaluating detection logic.
-- **REST API:** Expose fraud detection functionality through FastAPI.
-- **Graph Database Integration:** Use Neo4j and Cypher to query relationships and patterns efficiently.
-- **Evaluation Pipeline:** Run project evaluation scripts against generated graph data.
+## Detection Patterns
+
+| Pattern | How it works |
+|---|---|
+| **Fraud rings** | Customers sharing a device, phone or address are linked; a **disjoint-set (union-find)** merges direct and indirect links into rings. Identifiers shared by more than `max_share` customers (e.g. public Wi-Fi) are ignored. Each ring reports its shared identifiers and money moved inside it. |
+| **Circular transfers** | Cypher finds cycles `A → B → … → A` of length 3–5 where every transfer is above a minimum amount, transfers happen in time order, and the whole loop completes within a time window — classic layering / round-tripping. |
+| **Mule accounts** | Accounts that receive from many distinct senders in a short window and forward most of the money (`out ≥ out_ratio × in`). |
+| **Risk score (0–100)** | Combines the three signals per customer: ring membership (+25, more for larger rings), an account in a cycle (+35), a mule account (+30) — with a human-readable reason for every point. |
+
+## API
+
+| Endpoint | Returns |
+|---|---|
+| `GET /` | Interactive network visualiser (vis-network) |
+| `GET /health` | Health check |
+| `GET /stats` | Node and relationship counts |
+| `GET /rings?min_size=3&max_share=12` | Fraud rings |
+| `GET /cycles?min_amount=5000&window_hours=72&limit=200` | Circular transfers |
+| `GET /mules?min_senders=10&window_hours=72&out_ratio=0.7` | Mule accounts |
+| `GET /risk?top=50` | Highest-risk customers with reasons |
+| `GET /graph?customers=…&accounts=…` | Subgraph for visualisation |
+
+Interactive docs: http://127.0.0.1:8000/docs
+
+## Synthetic Data and Evaluation
+
+`scripts/generate_data.py` creates a realistic banking graph and **plants**
+known fraud, saving the answers to `data/ground_truth.json`:
+
+| | Count |
+|---|---:|
+| Customers | 2,000 |
+| Accounts | 2,497 |
+| Identifiers (devices, phones, addresses) | 6,006 |
+| Transfers | 8,093 |
+| Planted fraud rings | 6 |
+| Planted cycles | 12 |
+| Planted mule accounts | 3 |
+
+`scripts/evaluate.py` compares what the detectors find with the planted fraud
+and prints precision, recall and F1 for each pattern.
 
 ## Tech Stack
 
-| Technology | Purpose |
+| | |
 |---|---|
-| Python | Core application logic and data processing |
-| Neo4j | Graph database and relationship analysis |
-| Cypher | Graph queries and fraud pattern detection |
-| FastAPI | REST API layer |
-| Uvicorn | ASGI server |
-| Docker Compose | Run the Neo4j database |
-| Neo4j Python Driver | Connect Python applications to Neo4j |
-
-## Architecture
-
-```text
-Synthetic Banking Data
-          |
-          v
-    Data Generation
-          |
-          v
-    Graph Data Loader
-          |
-          v
-       Neo4j
-  (Nodes & Relationships)
-          |
-          v
-   Cypher Detection Queries
-          |
-          v
-   Fraud Detection Logic
-          |
-          v
-       FastAPI
-          |
-          v
-   Detection Results
-```
-
-## Graph Data Model
-
-The system represents banking information as a graph.
-
-### Entities
-
-- **Customer:** Represents a banking customer.
-- **Account:** Represents a bank account.
-- **Identifier:** Represents a shared identifier associated with entities, such as a phone number or other identifier, depending on the implemented data model.
-- **Transfer:** Represents a money transfer between accounts, if modeled as a separate graph entity in the implementation.
-
-### Relationships
-
-Relationships connect customers, accounts, identifiers, and transfers. The exact relationship types depend on the graph-loading implementation.
-
-This graph structure makes it possible to investigate connections across multiple entities rather than examining each transaction independently.
-
-## Project Structure
-
-```text
-neo4j-bank-fraud-detection-/
-├── app/
-│   ├── main.py              # FastAPI application
-│   ├── db.py                # Neo4j database connection helpers
-│   ├── queries.py           # Cypher query definitions
-│   └── detection.py         # Fraud detection logic
-├── scripts/
-│   ├── generate_data.py     # Generate synthetic banking data
-│   ├── load_graph.py        # Load data into Neo4j
-│   └── evaluate.py          # Evaluate detection results
-├── docker-compose.yml       # Neo4j container configuration
-├── requirements.txt         # Python dependencies
-├── .env                     # Local environment variables (not committed)
-├── .gitignore
-└── README.md
-```
-
-*The directory structure above reflects the project layout; adjust filenames if your implementation differs.*
+| Graph database | Neo4j 5 (Community), Cypher |
+| Backend | Python, FastAPI, Uvicorn, Neo4j Python driver |
+| Algorithms | Union-find for ring grouping; variable-length path matching for cycles |
+| Frontend | Single HTML page with vis-network |
+| Infrastructure | Docker Compose |
 
 ## Getting Started
 
-### Prerequisites
-
-Install the following:
-
-- Python 3.10 or later
-- Docker Desktop
-- Git
-
-### 1. Clone the Repository
+Requires Python 3.10+ and Docker.
 
 ```bash
 git clone https://github.com/karthikeya-kompella/neo4j-bank-fraud-detection-.git
 cd neo4j-bank-fraud-detection-
-```
 
-### 2. Start Neo4j
-
-Make sure Docker Desktop is running, then execute:
-
-```bash
-docker compose up -d
-```
-
-Check the running containers:
-
-```bash
-docker compose ps
-```
-
-Open the Neo4j Browser:
-
-[http://localhost:7474](http://localhost:7474)
-
-Use the Neo4j credentials configured in your local Docker Compose and environment settings.
-
-### 3. Create a Virtual Environment
-
-**Windows PowerShell**
-
-```powershell
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-```
-
-**Linux / macOS**
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
-```
-
-### 4. Install Dependencies
-
-```bash
-python -m pip install --upgrade pip
+docker compose up -d                 # Neo4j at http://localhost:7474
+python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -r requirements.txt
+cp .env.example .env                 # matches the docker-compose credentials
+
+python -m scripts.generate_data      # synthetic data + ground truth
+python -m scripts.load_graph         # load into Neo4j
+python -m scripts.evaluate           # precision / recall / F1 per pattern
+uvicorn app.main:app --reload        # API + visualiser at http://127.0.0.1:8000
 ```
 
-### 5. Configure Environment Variables
+## Project Structure
 
-Create a local `.env` file in the project root and configure the connection settings to match your Neo4j setup.
-
-```env
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=your_local_password
+```
+├── app/
+│   ├── main.py          FastAPI routes
+│   ├── detection.py     ring grouping (union-find), cycles, mules, risk scoring
+│   ├── queries.py       all Cypher in one place
+│   ├── db.py            Neo4j driver helpers
+│   └── static/index.html  network visualiser
+├── scripts/
+│   ├── generate_data.py synthetic data with planted fraud
+│   ├── load_graph.py    constraints, indexes and batched loading
+│   └── evaluate.py      detection vs ground truth
+├── docker-compose.yml   Neo4j 5
+└── requirements.txt
 ```
 
-Replace `your_local_password` with the password configured for your local Neo4j instance. Never commit real credentials or API keys.
+## Notes
 
-### 6. Generate Synthetic Data
-
-```bash
-python -m scripts.generate_data
-```
-
-This generates the synthetic banking dataset used by the project.
-
-### 7. Load the Graph
-
-```bash
-python -m scripts.load_graph
-```
-
-This loads the generated data into Neo4j so that the graph queries can analyze its entities and relationships.
-
-### 8. Run the Evaluation
-
-```bash
-python -m scripts.evaluate
-```
-
-Use the evaluation output to inspect the detection logic against the planted suspicious patterns in the synthetic dataset.
-
-### 9. Start the API
-
-```bash
-uvicorn app.main:app --reload
-```
-
-Once the application starts, open:
-
-- **API base URL:** [http://127.0.0.1:8000](http://127.0.0.1:8000)
-- **Interactive API documentation:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
-
-The available endpoints depend on the routes implemented in `app/main.py`.
-
-## Fraud Detection Approach
-
-The project focuses on detecting suspicious patterns through graph relationships.
-
-### 1. Fraud Rings
-
-Investigate groups of connected entities that may share accounts, identifiers, or transaction links.
-
-### 2. Circular Transactions
-
-Analyze transfer paths that return to an earlier account or entity. Such cycles can be suspicious, although legitimate activity can also form cycles.
-
-### 3. Shared Identifiers
-
-Find customers or accounts linked through common identifiers. These connections can reveal potentially related entities that deserve additional review.
-
-### 4. Potential Money Mules
-
-Analyze account relationships and transaction patterns that may indicate intermediary accounts used to move funds.
-
-**Important:** These patterns are investigation signals, not proof of fraud. Real-world deployment would require additional validation, risk scoring, and human review.
-
-## Evaluation
-
-The project includes an evaluation script and synthetic data with deliberately planted suspicious patterns.
-
-The data-generation output reports the following configured dataset statistics:
-
-| Metric | Generated count |
-|---|---:|
-| Customers | 2,000 |
-| Accounts | 2,497 |
-| Identifiers | 6,006 |
-| Transfers | 8,093 |
-| Planted fraud rings | 6 |
-| Planted cycles | 12 |
-| Planted money mules | 3 |
-
-These are synthetic dataset generation counts, not measured detection accuracy. Actual precision, recall, false-positive rate, and detection coverage should be reported only after running and validating the evaluation pipeline.
-
-## Security Considerations
-
-- Keep `.env` and other secret-bearing files out of version control.
-- Use strong credentials for any non-local Neo4j deployment.
-- Do not expose database ports publicly without appropriate network controls.
-- Use synthetic or properly anonymized data for development and demonstrations.
-- Validate detection results before making decisions that affect real customers.
-
-## Future Enhancements
-
-Potential extensions include:
-
-- Risk scoring for suspicious customers and accounts.
-- Interactive graph visualization of fraud networks.
-- Time-window analysis of transaction patterns.
-- Additional Cypher-based detection rules.
-- Precision, recall, and false-positive evaluation metrics.
-- Authentication and authorization for API endpoints.
-- Monitoring, structured logging, and deployment automation.
-
-## Disclaimer
-
-This project is intended for educational, research, and demonstration purposes. It uses synthetic banking data and does not constitute a production-ready financial crime detection system.
+- Detections are **investigation signals**, not proof of fraud; real use would
+  need validation, tuning and human review.
+- The Docker credentials are for local development only — change them before
+  exposing Neo4j anywhere.
 
 ## Author
 
-**Karthikeya Kompella**
-
-GitHub: [@karthikeya-kompella](https://github.com/karthikeya-kompella)
-
----
-
-*Built to explore graph databases, relationship-driven analytics, and fraud detection using Neo4j and Python.*
+**Karthikeya Kompella** — [GitHub](https://github.com/karthikeya-kompella) ·
+[LinkedIn](https://www.linkedin.com/in/karthikeyakompella/)
